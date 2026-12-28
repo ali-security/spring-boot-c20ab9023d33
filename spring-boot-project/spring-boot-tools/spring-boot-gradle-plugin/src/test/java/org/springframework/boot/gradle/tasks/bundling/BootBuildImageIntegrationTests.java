@@ -35,6 +35,7 @@ import org.apache.commons.compress.compressors.gzip.GzipCompressorOutputStream;
 import org.apache.commons.compress.utils.IOUtils;
 import org.gradle.testkit.runner.BuildResult;
 import org.gradle.testkit.runner.TaskOutcome;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.TestTemplate;
 import org.junit.jupiter.api.condition.OS;
 
@@ -58,6 +59,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * @author Scott Frederick
  * @author Rafael Ceccone
  */
+@Disabled("builder image projects.registry.vmware.com/springboot/spring-boot-cnb-builder:0.0.1 is no longer served (registry retired, 404)")
 @GradleCompatibility(configurationCache = true)
 @DisabledIfDockerUnavailable
 @DisabledOnOs(os = { OS.LINUX, OS.MAC }, architecture = "aarch64",

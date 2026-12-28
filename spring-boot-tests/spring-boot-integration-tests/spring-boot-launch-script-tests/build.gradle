@@ -7,7 +7,7 @@ plugins {
 
 description = "Spring Boot Launch Script Integration Tests"
 
-def jdkVersion = "8u382+6"
+def jdkVersion = "8u514+5"
 def jdkArch = "aarch64".equalsIgnoreCase(System.getProperty("os.arch")) ? "aarch64" : "amd64"
 
 configurations {

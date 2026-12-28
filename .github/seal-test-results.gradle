@@ -1,0 +1,238 @@
+// Sealed-fork CI init script (loaded with -I by build-pull-request.yml).
+//
+// 1. Spring Boot's build configures no test logging, so without this the log never
+//    states how many tests ran. Every Test task prints a TEST SUMMARY line, and the
+//    whole leg's results (per-task totals plus every skipped test with its reason)
+//    are appended to build/seal-test-report.txt, which the workflow's last step
+//    prints grouped by reason so it sits at the end of the log.
+// 2. Style/format/architecture lint gates never execute the code under test, so
+//    they are switched off; the test tasks still run.
+// 3. Test results are never taken from the build cache or considered up to date,
+//    so every reported test really executed in this run.
+
+def gatePrefixes = ['checkstyle', 'checkFormat', 'checkArchitecture']
+def conditionPattern = ~/^(Disabled\w*|Enabled\w*|Ignore\w*|ClassPathExclusions|Assume\w*|ForkedClassPath)$/
+def assumePattern = ~/.*\b(assume\w*|Assumptions\.\w+)\s*\(.*/
+
+def reportFile = { Project p -> new File(p.rootProject.projectDir, 'build/seal-test-report.txt') }
+def reportLock = new Object()
+
+def sourceIndex = { Project project ->
+	def ext = project.rootProject.extensions.extraProperties
+	if (ext.has('sealSourceIndex')) {
+		return ext.get('sealSourceIndex')
+	}
+	def byFqcn = [:]
+	def bySimple = [:]
+	project.rootProject.allprojects.each { p ->
+		['test', 'testFixtures', 'intTest', 'main', 'dockerTest'].each { set ->
+			['java', 'kotlin'].each { lang ->
+				def dir = new File(p.projectDir, "src/${set}/${lang}")
+				if (dir.isDirectory()) {
+					dir.eachFileRecurse { f ->
+						if (f.name.endsWith('.java') || f.name.endsWith('.kt')) {
+							def rel = dir.toPath().relativize(f.toPath()).toString().replace('\\', '/')
+							def fqcn = rel.replaceAll(/\.(java|kt)$/, '').replace('/', '.')
+							byFqcn.putIfAbsent(fqcn, f)
+							bySimple.putIfAbsent(f.name.replaceAll(/\.(java|kt)$/, ''), f)
+						}
+					}
+				}
+			}
+		}
+	}
+	def index = [fqcn: byFqcn, simple: bySimple]
+	ext.set('sealSourceIndex', index)
+	index
+}
+
+// Text of the annotation block directly above line idx (handles multi-line annotations).
+def annotationBlock = { List<String> lines, int idx ->
+	def collected = []
+	for (int i = idx - 1; i >= 0 && i >= idx - 20; i--) {
+		def l = lines[i].trim()
+		if (l.isEmpty() || l.endsWith(';') || l.endsWith('}') || l.endsWith('{') || l.endsWith('*/')
+				|| l.startsWith('*') || l.startsWith('/')) {
+			break
+		}
+		collected.add(0, l)
+	}
+	collected.join(' ')
+}
+
+// Condition annotations in a block, expanding project meta-annotations (e.g.
+// @TestWithJetty10 = @EnabledForJreRange(min = JRE.JAVA_11)).
+def conditions
+conditions = { Map index, String block, int depth ->
+	def result = []
+	def m = block =~ /@(\w+)(\s*\((?:[^()]|\([^()]*\))*\))?/
+	while (m.find()) {
+		def name = m.group(1)
+		def text = m.group(0).replaceAll(/\s+/, ' ')
+		if (name ==~ conditionPattern) {
+			result << text
+		}
+		else if (depth < 2 && index.simple[name] != null && !(name ==~ /Test|Override|TestTemplate|ParameterizedTest/)) {
+			def metaLines = index.simple[name].readLines('UTF-8')
+			def declIdx = metaLines.findIndexOf { it =~ /@interface\s+${java.util.regex.Pattern.quote(name)}\b/ }
+			if (declIdx >= 0) {
+				def inner = conditions(index, annotationBlock(metaLines, declIdx), depth + 1)
+				if (!inner.isEmpty()) {
+					result << "@${name} = ${inner.join(' ')}"
+				}
+			}
+		}
+	}
+	result
+}
+
+def typeAnnotations = { Map index, List<String> lines, String simpleName ->
+	def idx = lines.findIndexOf { it =~ /\b(class|interface)\s+${java.util.regex.Pattern.quote(simpleName)}\b/ }
+	idx >= 0 ? conditions(index, annotationBlock(lines, idx), 0) : []
+}
+
+def methodReason
+methodReason = { Map index, String className, String method, int depth ->
+	if (depth > 5) {
+		return []
+	}
+	def outer = className.replaceAll(/\$.*/, '')
+	def nestedName = className.contains('$') ? className.substring(className.lastIndexOf('$') + 1) : null
+	def file = index.fqcn[outer]
+	if (file == null) {
+		return []
+	}
+	def lines = file.readLines('UTF-8')
+	def reasons = []
+	reasons.addAll(typeAnnotations(index, lines, outer.substring(outer.lastIndexOf('.') + 1)))
+	if (nestedName != null) {
+		reasons.addAll(typeAnnotations(index, lines, nestedName))
+	}
+	def idx = lines.findIndexOf { it =~ /\b(void|fun)\s+${java.util.regex.Pattern.quote(method)}\s*\(/ }
+	if (idx >= 0) {
+		reasons.addAll(conditions(index, annotationBlock(lines, idx), 0))
+		int braces = 0
+		boolean opened = false
+		for (int i = idx; i < lines.size(); i++) {
+			def l = lines[i]
+			if (l ==~ assumePattern) {
+				reasons << l.trim()
+			}
+			braces += l.count('{') - l.count('}')
+			if (l.contains('{')) {
+				opened = true
+			}
+			if (opened && braces <= 0) {
+				break
+			}
+		}
+		lines.eachWithIndex { l, i ->
+			if (l ==~ /\s*@(BeforeEach|BeforeAll|Before|BeforeClass)\b.*/) {
+				for (int j = i + 1; j < Math.min(lines.size(), i + 15); j++) {
+					if (lines[j] ==~ assumePattern) {
+						reasons << ('lifecycle: ' + lines[j].trim())
+					}
+				}
+			}
+		}
+	}
+	else {
+		def simple = outer.substring(outer.lastIndexOf('.') + 1)
+		def ext = (lines.join('\n') =~ /(?s)\bclass\s+${java.util.regex.Pattern.quote(simple)}\b[^{]*?\bextends\s+(\w+)/)
+		if (ext.find()) {
+			def parent = ext.group(1)
+			def imp = lines.find { it ==~ /\s*import\s+[\w.]+\.${parent}\s*;\s*/ }
+			def parentFqcn = imp != null ? imp.trim().replaceAll(/^import\s+/, '').replaceAll(/\s*;\s*$/, '')
+					: outer.substring(0, outer.lastIndexOf('.') + 1) + parent
+			def inherited = methodReason(index, parentFqcn, method, depth + 1)
+			reasons.addAll(inherited.collect { "(inherited from ${parent}) " + it })
+		}
+	}
+	reasons.unique()
+}
+
+allprojects {
+	tasks.matching { task -> gatePrefixes.any { task.name.startsWith(it) } }.configureEach {
+		it.enabled = false
+	}
+	tasks.withType(Test).configureEach { Test t ->
+		t.outputs.cacheIf { false }
+		t.outputs.upToDateWhen { false }
+		def skipped = []
+		def failedAttempts = []
+		def failedKeys = [] as LinkedHashSet
+		def recoveredKeys = [] as LinkedHashSet
+		t.afterTest { TestDescriptor desc, TestResult result ->
+			def key = "${desc.className}#${desc.name}".toString()
+			if (result.resultType == TestResult.ResultType.SUCCESS && failedKeys.contains(key)) {
+				recoveredKeys << key
+			}
+			if (result.resultType == TestResult.ResultType.SKIPPED) {
+				def method = desc.name
+				def label = desc.name
+				try {
+					label = desc.displayName
+				}
+				catch (Throwable ignored) {
+				}
+				if (!(method ==~ /^[\w$]+(\(.*\))?(\[\d+\])?$/) && desc.parent != null && desc.parent.name != null) {
+					method = desc.parent.name
+				}
+				method = method.replaceAll(/[(\[].*$/, '')
+				def msg = result.exception != null ? result.exception.toString().readLines().find() : null
+				skipped << [desc.className ?: desc.name, method, label, msg]
+			}
+			if (result.resultType == TestResult.ResultType.FAILURE) {
+				failedAttempts << key
+				failedKeys << key
+				t.logger.lifecycle("FAILED TEST ATTEMPT ${desc.className} > ${desc.name} (upstream test-retry re-runs failed tests up to 3 times on CI): ${result.exception}")
+			}
+		}
+		t.afterSuite { TestDescriptor desc, TestResult result ->
+			if (desc.parent == null) {
+				def finalFailed = failedKeys.findAll { !recoveredKeys.contains(it) }
+				def uniqueTests = result.testCount - (failedAttempts.size() - failedKeys.size()) - recoveredKeys.size()
+				def passed = uniqueTests - finalFailed.size() - result.skippedTestCount
+				def out = []
+				recoveredKeys.each { key ->
+					t.logger.lifecycle("FLAKY TEST PASSED ON RETRY: ${key} (${t.path}) -- failed its first attempt, then passed when upstream's Develocity test-retry (maxRetries=3 on CI, failOnPassedAfterRetry=false) re-ran it")
+					out << "FLAKY|${t.path}|${key}"
+				}
+				finalFailed.each { key ->
+					t.logger.lifecycle("TEST FAILED AFTER ALL RETRIES: ${key} (${t.path})")
+				}
+				t.logger.lifecycle("TEST SUMMARY ${t.path}: tests=${uniqueTests} passed=${passed} failed=${finalFailed.size()} skipped=${result.skippedTestCount} result=${finalFailed.isEmpty() ? 'SUCCESS' : 'FAILURE'} (after upstream test-retry; raw executions=${result.testCount}, failed attempts=${failedAttempts.size()}, passed on retry=${recoveredKeys.size()})")
+				out << "SUMMARY|${t.path}|${uniqueTests}|${passed}|${finalFailed.size()}|${result.skippedTestCount}"
+				if (!skipped.isEmpty()) {
+					def index = sourceIndex(t.project)
+					skipped.each { entry ->
+						def (cls, m, label, msg) = entry
+						def reasons = []
+						try {
+							reasons = methodReason(index, cls, m, 0)
+						}
+						catch (Exception ex) {
+							reasons = ["(source lookup failed: ${ex.message})"]
+						}
+						if (msg != null) {
+							reasons << "aborted: ${msg}"
+						}
+						def reason = reasons.isEmpty() ? 'no annotation/assumption found in source; skipped by a JUnit platform execution condition' : reasons.join(' ; ')
+						reason = reason.replace('|', '/')
+						if (reason.length() > 240) {
+							reason = reason.substring(0, 240) + '...'
+						}
+						def simple = cls.substring(cls.lastIndexOf('.') + 1)
+						def testLabel = (label != null && label != m && !label.startsWith(m)) ? "${m} [${label}]" : m
+						out << "SKIP|${reason}|${simple}#${testLabel}".replace('\n', ' ')
+					}
+				}
+				synchronized (reportLock) {
+					def f = reportFile(t.project)
+					f.parentFile.mkdirs()
+					f << out.collect { it.toString() + '\n' }.join('')
+				}
+			}
+		}
+	}
+}

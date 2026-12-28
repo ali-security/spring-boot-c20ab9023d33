@@ -1,43 +1,152 @@
 name: Build Pull Request
-on: pull_request
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Gradle test task + --tests selector to run instead of the full build (empty = full build)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build pull request
-    runs-on: ubuntu22-8-32
-    if: ${{ github.repository == 'spring-projects/spring-boot' }}
+    name: Build pull request (${{ matrix.leg.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        # Sealed-fork CI: upstream's single `./gradlew --no-parallel --continue build` runs on a
+        # 32-core runner; on ubuntu-latest it is split into one leg per module group. The legs
+        # together run the same `build` (every project's assemble + check), each project in
+        # exactly one leg; the last leg is `build` minus every other leg's projects.
+        leg:
+          - name: core
+            tasks: ':spring-boot-project:spring-boot:build'
+          - name: autoconfigure
+            tasks: ':spring-boot-project:spring-boot-autoconfigure:build'
+          - name: actuator
+            tasks: ':spring-boot-project:spring-boot-actuator:build :spring-boot-project:spring-boot-actuator-autoconfigure:build'
+          - name: test-devtools
+            tasks: ':spring-boot-project:spring-boot-autoconfigure:jar :spring-boot-project:spring-boot-test:build :spring-boot-project:spring-boot-test-autoconfigure:build :spring-boot-project:spring-boot-devtools:build :spring-boot-project:spring-boot-properties-migrator:build'
+          - name: gradle-plugin
+            tasks: ':spring-boot-project:spring-boot-tools:spring-boot-gradle-plugin:build'
+          - name: maven-plugin
+            tasks: ':spring-boot-project:spring-boot-tools:spring-boot-maven-plugin:build'
+          - name: tools-cli
+            tasks: >-
+              :spring-boot-project:spring-boot-tools:spring-boot-antlib:build
+              :spring-boot-project:spring-boot-tools:spring-boot-autoconfigure-processor:build
+              :spring-boot-project:spring-boot-tools:spring-boot-buildpack-platform:build
+              :spring-boot-project:spring-boot-tools:spring-boot-configuration-metadata:build
+              :spring-boot-project:spring-boot-tools:spring-boot-configuration-processor:build
+              :spring-boot-project:spring-boot-tools:spring-boot-gradle-test-support:build
+              :spring-boot-project:spring-boot-tools:spring-boot-jarmode-layertools:build
+              :spring-boot-project:spring-boot-tools:spring-boot-loader:build
+              :spring-boot-project:spring-boot-tools:spring-boot-loader-tools:build
+              :spring-boot-project:spring-boot-tools:spring-boot-test-support:build
+              :spring-boot-project:spring-boot-cli:build
+          - name: integration-tests
+            tasks: >-
+              :spring-boot-tests:spring-boot-integration-tests:spring-boot-configuration-processor-tests:build
+              :spring-boot-tests:spring-boot-integration-tests:spring-boot-launch-script-tests:build
+              :spring-boot-tests:spring-boot-integration-tests:spring-boot-loader-tests:build
+              :spring-boot-tests:spring-boot-integration-tests:spring-boot-server-tests:build
+          - name: rest
+            tasks: >-
+              build
+              -x :spring-boot-project:spring-boot:build
+              -x :spring-boot-project:spring-boot-autoconfigure:build
+              -x :spring-boot-project:spring-boot-actuator:build
+              -x :spring-boot-project:spring-boot-actuator-autoconfigure:build
+              -x :spring-boot-project:spring-boot-test:build
+              -x :spring-boot-project:spring-boot-test-autoconfigure:build
+              -x :spring-boot-project:spring-boot-devtools:build
+              -x :spring-boot-project:spring-boot-properties-migrator:build
+              -x :spring-boot-project:spring-boot-tools:spring-boot-gradle-plugin:build
+              -x :spring-boot-project:spring-boot-tools:spring-boot-maven-plugin:build
+              -x :spring-boot-project:spring-boot-tools:spring-boot-antlib:build
+              -x :spring-boot-project:spring-boot-tools:spring-boot-autoconfigure-processor:build
+              -x :spring-boot-project:spring-boot-tools:spring-boot-buildpack-platform:build
+              -x :spring-boot-project:spring-boot-tools:spring-boot-configuration-metadata:build
+              -x :spring-boot-project:spring-boot-tools:spring-boot-configuration-processor:build
+              -x :spring-boot-project:spring-boot-tools:spring-boot-gradle-test-support:build
+              -x :spring-boot-project:spring-boot-tools:spring-boot-jarmode-layertools:build
+              -x :spring-boot-project:spring-boot-tools:spring-boot-loader:build
+              -x :spring-boot-project:spring-boot-tools:spring-boot-loader-tools:build
+              -x :spring-boot-project:spring-boot-tools:spring-boot-test-support:build
+              -x :spring-boot-project:spring-boot-cli:build
+              -x :spring-boot-tests:spring-boot-integration-tests:spring-boot-configuration-processor-tests:build
+              -x :spring-boot-tests:spring-boot-integration-tests:spring-boot-launch-script-tests:build
+              -x :spring-boot-tests:spring-boot-integration-tests:spring-boot-loader-tests:build
+              -x :spring-boot-tests:spring-boot-integration-tests:spring-boot-server-tests:build
     steps:
+      - name: Check out code
+        if: ${{ inputs.test-filter == '' || matrix.leg.name == 'core' }}
+        uses: actions/checkout@v4
+
       - name: Set up JDK 8
+        if: ${{ inputs.test-filter == '' || matrix.leg.name == 'core' }}
         uses: actions/setup-java@v3
         with:
           java-version: '8'
           distribution: 'liberica'
-
-      - name: Check out code
-        uses: actions/checkout@v4
-
-      - name: Validate Gradle wrapper
-        uses: gradle/wrapper-validation-action@v1
+          cache: 'gradle'
 
       - name: Set up Gradle
-        uses: gradle/gradle-build-action@842c587ad8aa4c68eeba24c396e15af4c2e9f30a
+        if: ${{ inputs.test-filter == '' || matrix.leg.name == 'core' }}
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Let Testcontainers and the buildpack client talk to the runner's Docker
+        if: ${{ inputs.test-filter == '' }}
+        # Docker 29 on the runner rejects API versions below 1.44 by default; Testcontainers 1.18
+        # negotiates 1.32 and spring-boot-buildpack-platform uses 1.24.
+        run: |
+          sudo mkdir -p /etc/systemd/system/docker.service.d
+          printf '[Service]\nEnvironment=DOCKER_MIN_API_VERSION=1.24\n' | sudo tee /etc/systemd/system/docker.service.d/seal-min-api.conf
+          if [ -s /etc/docker/daemon.json ]; then
+            sudo jq '. + {"features": ((.features // {}) + {"containerd-snapshotter": false})}' /etc/docker/daemon.json | sudo tee /etc/docker/daemon.json.new
+          else
+            echo '{"features": {"containerd-snapshotter": false}}' | sudo tee /etc/docker/daemon.json.new
+          fi
+          sudo mv /etc/docker/daemon.json.new /etc/docker/daemon.json
+          sudo systemctl daemon-reload
+          sudo systemctl restart docker
+          docker version
 
       - name: Build
+        if: ${{ inputs.test-filter == '' || matrix.leg.name == 'core' }}
         env:
           CI: 'true'
           GRADLE_ENTERPRISE_URL: 'https://ge.spring.io'
-        run: ./gradlew -Dorg.gradle.internal.launcher.welcomeMessageEnabled=false --no-daemon --no-parallel --continue build
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew -Dorg.gradle.internal.launcher.welcomeMessageEnabled=false --no-daemon --no-parallel --continue --no-build-cache -I .github/seal-test-results.gradle :spring-boot-project:spring-boot:jar ${{ inputs.test-filter }}
+          else
+            ./gradlew -Dorg.gradle.internal.launcher.welcomeMessageEnabled=false --no-daemon --no-parallel --continue --no-build-cache -I .github/seal-test-results.gradle ${{ matrix.leg.tasks }}
+          fi
+
+      - name: Upload JAR artifact
+        if: ${{ matrix.leg.name == 'core' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: spring-boot-jar
+          path: spring-boot-project/spring-boot/build/libs/spring-boot-2.7.18.jar
+          if-no-files-found: error
 
       - name: Print JVM thread dumps when cancelled
         uses: ./.github/actions/print-jvm-thread-dumps
         if: cancelled()
 
       - name: Upload build reports
-        uses: actions/upload-artifact@v3
+        uses: actions/upload-artifact@v4
         if: failure()
         with:
-          name: build-reports
+          name: build-reports-${{ matrix.leg.name }}
           path: '**/build/reports/'
+
+      - name: Test report (totals and skipped tests with reasons)
+        if: ${{ always() && (inputs.test-filter == '' || matrix.leg.name == 'core') }}
+        run: python3 .github/seal-test-report.py build/seal-test-report.txt

@@ -18,6 +18,7 @@ package org.springframework.boot.buildpack.platform.docker;
 
 import java.io.IOException;
 
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
 import org.springframework.boot.buildpack.platform.docker.type.ImageReference;
@@ -33,6 +34,7 @@ class DockerApiIntegrationTests {
 
 	private final DockerApi docker = new DockerApi();
 
+	@Disabled("gcr.io/paketo-buildpacks/builder:base has been removed from the registry, so the pull cannot succeed")
 	@Test
 	void pullImage() throws IOException {
 		this.docker.image()
